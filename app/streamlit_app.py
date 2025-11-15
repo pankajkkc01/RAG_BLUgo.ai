@@ -113,7 +113,7 @@ def run_main_app():
 
     # Centered logo
     st.markdown("<h3 style='text-align: center;'></h3>", unsafe_allow_html=True)
-    image = Image.open("logo2.png")
+    image = Image.open("blugo.png")
     st.image(image, width=100, use_container_width=True)
 
     st.markdown("### 👋 Welcome to BLUgo – Your AI Business Coach")

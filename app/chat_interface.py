@@ -4,7 +4,7 @@ from PIL import Image
 
 # Load avatars
 user_avatar = Image.open("query_logo.jpg")           # e.g. a rectangular icon with 'Y' or 'YOU'
-assistant_avatar = Image.open("response_logo.jpg")  # e.g. RJ sir as AI icon
+assistant_avatar = Image.open("blugo_response.png")  # e.g. RJ sir as AI icon
 
 def display_chat_interface():
     # Show message history
