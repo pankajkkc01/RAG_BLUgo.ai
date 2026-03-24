@@ -129,6 +129,23 @@ def run_main_app():
     if "model" not in st.session_state:
         st.session_state["model"] = "gpt-4o"  # Default model
 
+    # ── AUDIO FEATURE: session state for audio toggle ─────────────────────────
+    # Persists the user's audio preference across reruns within the same session.
+    # Default is False — audio is OFF until the user explicitly turns it on.
+    # TO DISABLE: remove this block and the toggle rendering below.
+    if "enable_audio" not in st.session_state:
+        st.session_state["enable_audio"] = False
+    # ── AUDIO FEATURE: Audio toggle rendered in sidebar ───────────────────────
+    # Placed in sidebar so it doesn't clutter the main chat area.
+    # st.sidebar.toggle is a simple ON/OFF switch — clean and minimal.
+    # When toggled, Streamlit reruns and the new value is picked up by chat_interface.
+    st.session_state["enable_audio"] = st.sidebar.toggle(
+        "🔊 Audio Response",
+        value=st.session_state["enable_audio"],
+        help="When ON, BLUgo will speak the response aloud after each answer."
+    )
+    # ── END AUDIO FEATURE ─────────────────────────────────────────────────────
+
     # Display the chat interface
     display_chat_interface()
 

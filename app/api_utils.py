@@ -1,9 +1,15 @@
 import requests
 import streamlit as st
 
-def get_api_response(question, session_id, model):
+def get_api_response(question, session_id, model, enable_audio=False):
+    # ── AUDIO FEATURE: added enable_audio parameter ────────────────────────────
+    # enable_audio is False by default — so all existing calls to this function
+    # continue to work without any change. Only when the toggle is ON does the
+    # backend perform TTS and return audio_base64 in the response.
+    # TO DISABLE: remove the enable_audio param and its inclusion in `data` below.
+    # ──────────────────────────────────────────────────────────────────────────
     headers = {'accept': 'application/json', 'Content-Type': 'application/json'}
-    data = {"question": question, "model": model}
+    data = {"question": question, "model": model, "enable_audio": enable_audio}
     if session_id:
         data["session_id"] = session_id
 

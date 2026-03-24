@@ -2,8 +2,17 @@ import os
 import shutil
 import uuid
 import logging
+import base64                         # AUDIO FEATURE: needed to encode MP3 bytes → string for JSON transport
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.responses import JSONResponse
+
+# ── AUDIO FEATURE: OpenAI client import ───────────────────────────────────────
+# OpenAI's Python SDK (>=1.0.0) has a built-in TTS method: client.audio.speech.create()
+# We import OpenAI here to use it for Text-to-Speech after the RAG answer is ready.
+# No new package needed — already installed via langchain-openai which pulls openai in.
+# TO DISABLE: remove this import and the audio block in the /chat endpoint below.
+from openai import OpenAI
+# ─────────────────────────────────────────────────────────────────────────────
 
 from pydantic_model import (
     QueryInput, QueryResponse, DocumentInfo, DeleteFileRequest,
@@ -21,8 +30,15 @@ from langchain_utils import get_rag_chain
 # ——— Logging ———————————————————————————————————————————————————————————
 logging.basicConfig(filename='app.log', level=logging.INFO)
 
-# ——— App Init ——————————————————————————————————————————————————————————  
+# ——— App Init ——————————————————————————————————————————————————————————
 app = FastAPI()
+
+# ── AUDIO FEATURE: Shared OpenAI client instance ──────────────────────────────
+# Reads OPENAI_API_KEY from environment (already in your .env via langchain setup).
+# Created once at startup — reused for every TTS call, efficient and thread-safe.
+# TO DISABLE: remove this line and the audio block in /chat below.
+openai_client = OpenAI()
+# ─────────────────────────────────────────────────────────────────────────────
 
 
 # ——— 1) Chat Endpoint —————————————————————————————————————————————————————
@@ -34,7 +50,41 @@ def chat(query_input: QueryInput):
     chain     = get_rag_chain(query_input.model.value)
     answer    = chain.invoke({"input": query_input.question, "chat_history": history})["answer"]
     insert_application_logs(session_id, query_input.question, answer, query_input.model.value)
-    return QueryResponse(answer=answer, session_id=session_id, model=query_input.model)
+
+    # ── AUDIO FEATURE: TTS block ───────────────────────────────────────────────
+    # This block runs ONLY when the frontend explicitly sends enable_audio=True.
+    # If enable_audio is False (default), this entire block is skipped —
+    # the endpoint behaves exactly as before and returns text only.
+    #
+    # What happens here:
+    #   1. Call OpenAI TTS API with the answer text.
+    #   2. Model: tts-1 (fast & cheap). Switch to tts-1-hd for higher quality.
+    #   3. Voice: "nova" — clear, professional female voice. Options: alloy, echo,
+    #      fable, onyx, nova, shimmer. Change to your preference.
+    #   4. The API returns raw MP3 bytes. We base64-encode them so they can travel
+    #      safely inside a JSON response field (JSON can't carry raw binary).
+    #   5. On error: log it and continue — the text answer is still returned,
+    #      audio_base64 will simply be None. Never block the text response.
+    #
+    # TO DISABLE THIS ENTIRELY: delete this entire if-block. Nothing else breaks.
+    # ──────────────────────────────────────────────────────────────────────────
+    audio_base64 = None
+    if query_input.enable_audio:
+        try:
+            tts_response = openai_client.audio.speech.create(
+                model="tts-1",       # tts-1 = fast/cheap | tts-1-hd = high quality
+                voice="nova",        # nova = clear female voice; change if preferred
+                input=answer
+            )
+            # .content gives raw MP3 bytes; encode to base64 string for JSON
+            audio_base64 = base64.b64encode(tts_response.content).decode("utf-8")
+            logging.info(f"Session {session_id}: TTS audio generated successfully.")
+        except Exception as e:
+            # Non-fatal: log the error but still return the text answer
+            logging.error(f"Session {session_id}: TTS failed — {e}")
+    # ── END AUDIO FEATURE ─────────────────────────────────────────────────────
+
+    return QueryResponse(answer=answer, session_id=session_id, model=query_input.model, audio_base64=audio_base64)
 
 
 # ——— 2) Upload & Index Document —————————————————————————————————————————————
