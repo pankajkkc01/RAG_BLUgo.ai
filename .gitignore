@@ -26,6 +26,13 @@ api/chroma_db/
 api/uploaded_docs/
 Documents/
 
+# Next.js build output
+.next/
+out/
+
+# Node modules
+node_modules/
+
 # OS files
 .DS_Store
 Thumbs.db

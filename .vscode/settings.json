@@ -1,0 +1,15 @@
+{
+    // WHY THIS EXISTS:
+    // db_utils.py lives in the api/ folder, but streamlit_app.py (in app/) imports it.
+    // At runtime, Python finds it because of sys.path.append() in streamlit_app.py.
+    // But VS Code never executes code — it only reads it statically.
+    // So VS Code's Pylance analyzer couldn't find db_utils and showed an import warning.
+    //
+    // RULE TO REMEMBER:
+    // sys.path.append()  → fixes imports for Python at runtime
+    // extraPaths         → fixes imports for VS Code at analysis time
+    // Both need to know where to look — they are two separate systems.
+    "python.analysis.extraPaths": [
+        "./api"  // tells VS Code: also look inside api/ when resolving imports
+    ]
+}

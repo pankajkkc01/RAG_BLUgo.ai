@@ -3,8 +3,10 @@ import shutil
 import uuid
 import logging
 import base64                         # AUDIO FEATURE: needed to encode MP3 bytes → string for JSON transport
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 # ── AUDIO FEATURE: OpenAI client import ───────────────────────────────────────
 # OpenAI's Python SDK (>=1.0.0) has a built-in TTS method: client.audio.speech.create()
@@ -16,14 +18,20 @@ from openai import OpenAI
 
 from pydantic_model import (
     QueryInput, QueryResponse, DocumentInfo, DeleteFileRequest,
-    UserLogin, FeedbackModel, AllowedUser, AllowedUserList
+    UserLogin, FeedbackModel, AllowedUser, AllowedUserList,
+    SignupRequest, LoginRequest, TokenResponse,
+    ThreadCreate, ThreadResponse
 )
 from db_utils import (
     insert_application_logs, get_chat_history, get_all_documents,
     insert_document_record, delete_document_record,
     insert_feedback_log, insert_user_login, get_all_logged_users,
-    insert_allowed_users, delete_allowed_user, list_allowed_users
+    insert_allowed_users, delete_allowed_user, list_allowed_users,
+    create_user, get_user_by_email,
+    create_thread, get_threads_by_user, get_thread_by_id,
+    delete_thread, update_thread_title
 )
+from auth import hash_password, verify_password, create_access_token, decode_access_token
 from chroma_utils import index_document_to_chroma, delete_doc_from_chroma
 from langchain_utils import get_rag_chain
 
@@ -32,6 +40,14 @@ logging.basicConfig(filename='app.log', level=logging.INFO)
 
 # ——— App Init ——————————————————————————————————————————————————————————
 app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # ── AUDIO FEATURE: Shared OpenAI client instance ──────────────────────────────
 # Reads OPENAI_API_KEY from environment (already in your .env via langchain setup).
@@ -44,7 +60,19 @@ openai_client = OpenAI()
 # ——— 1) Chat Endpoint —————————————————————————————————————————————————————
 @app.post("/chat", response_model=QueryResponse)
 def chat(query_input: QueryInput):
-    session_id = query_input.session_id or str(uuid.uuid4())
+    # ── SESSION ID RESOLUTION ──────────────────────────────────────────────────
+    # Two callers use this endpoint:
+    #   1. Old Streamlit UI → sends session_id (random uuid string)
+    #   2. New Next.js frontend → sends thread_id (integer from threads table)
+    #
+    # If thread_id is provided, we use it as the session_id (converted to string).
+    # This way, chat history in application_logs is scoped to the thread.
+    # If not provided, fall back to session_id (Streamlit behaviour unchanged).
+    # ──────────────────────────────────────────────────────────────────────────
+    if query_input.thread_id is not None:
+        session_id = str(query_input.thread_id)
+    else:
+        session_id = query_input.session_id or str(uuid.uuid4())
     logging.info(f"Session {session_id} Q: {query_input.question}")
     history   = get_chat_history(session_id)
     chain     = get_rag_chain(query_input.model.value)
@@ -165,3 +193,213 @@ def remove_allowed_user(user: AllowedUser):
 @app.get("/list-allowed-users")
 def get_allowed_users():
     return {"users": list_allowed_users()}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# JWT AUTH ENDPOINTS
+# ═══════════════════════════════════════════════════════════════════
+
+# ─────────────────────────────────────────────────────────────────
+# HTTPBearer — FastAPI's built-in helper for reading JWT tokens.
+# When you add `Depends(security)` to an endpoint, FastAPI will:
+#   1. Look for the "Authorization" header in the incoming request
+#   2. Expect it to look like: "Bearer xxxxx.yyyyy.zzzzz"
+#   3. Extract the token string and pass it to your function
+# If the header is missing, FastAPI auto-returns 403 before your
+# function even runs. This is called a "guard" pattern.
+# ─────────────────────────────────────────────────────────────────
+security = HTTPBearer()
+
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    """
+    This is a FastAPI dependency — a reusable function that runs
+    before any protected endpoint.
+
+    HOW Depends() WORKS:
+    When you write `Depends(get_current_user)` in an endpoint,
+    FastAPI calls get_current_user() first. If it raises an
+    HTTPException, the endpoint never runs. If it returns a value,
+    that value is passed into your endpoint function as a parameter.
+
+    Think of it like a security guard at a door:
+      - Guard checks your ID (token)
+      - If valid → lets you in and tells the room who you are
+      - If invalid → blocks you at the door with 401
+
+    This pattern is called Dependency Injection — very common in
+    FastAPI, Django, Spring (Java), Angular (frontend), and more.
+    Learning it here means you understand it everywhere.
+    """
+    token = credentials.credentials
+    payload = decode_access_token(token)
+
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    email = payload.get("sub")
+    if not email:
+        raise HTTPException(status_code=401, detail="Token missing subject")
+
+    user = get_user_by_email(email)
+    if not user:
+        raise HTTPException(status_code=401, detail="User no longer exists")
+
+    return user
+
+
+# ─────────────────────────────────────────────────────────────────
+# POST /signup
+# ─────────────────────────────────────────────────────────────────
+@app.post("/signup", response_model=TokenResponse)
+def signup(request: SignupRequest):
+    """
+    1. Check if email is already taken → 400 if yes
+    2. Hash the password → store hash (never plain text)
+    3. Create user in DB
+    4. Issue JWT token immediately (user is logged in after signup)
+    5. Return token to frontend
+    """
+    existing = get_user_by_email(request.email)
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+
+    hashed = hash_password(request.password)
+    create_user(request.name, request.email, request.phone, hashed)
+
+    token = create_access_token({"sub": request.email})
+    return TokenResponse(access_token=token)
+
+
+# ─────────────────────────────────────────────────────────────────
+# POST /login
+# ─────────────────────────────────────────────────────────────────
+@app.post("/login", response_model=TokenResponse)
+def login(request: LoginRequest):
+    """
+    1. Find user by email
+    2. Verify password against stored hash
+    3. If both pass → issue JWT token
+    4. Return token
+
+    SECURITY NOTE: We return the same error message whether the email
+    doesn't exist OR the password is wrong. This is intentional.
+    If we said "email not found" vs "wrong password", attackers could
+    use that difference to discover which emails are registered.
+    This is called "user enumeration" — a real security vulnerability.
+    """
+    user = get_user_by_email(request.email)
+    if not user or not verify_password(request.password, user["hashed_password"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    token = create_access_token({"sub": user["email"]})
+    return TokenResponse(access_token=token)
+
+
+# ─────────────────────────────────────────────────────────────────
+# GET /me — protected route example
+# Any endpoint with `Depends(get_current_user)` requires a valid token.
+# The `current_user` parameter is the dict returned by get_current_user().
+# ─────────────────────────────────────────────────────────────────
+@app.get("/me")
+def get_me(current_user: dict = Depends(get_current_user)):
+    """
+    Returns the logged-in user's profile.
+    Frontend calls this to confirm the token is still valid
+    and to get user info (name, email) to display in the UI.
+    """
+    return {
+        "id":    current_user["id"],
+        "name":  current_user["name"],
+        "email": current_user["email"],
+        "phone": current_user["phone"]
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════
+# THREAD ENDPOINTS
+#
+# All three are protected — they all have Depends(get_current_user).
+# This means:
+#   - No token → FastAPI rejects the request before your code runs
+#   - Valid token → get_current_user runs, returns the user dict
+#   - Your endpoint receives current_user automatically
+#
+# WHY all thread operations need auth:
+#   Threads are personal. You should only see, create, or delete
+#   YOUR threads. The user_id filter in every DB call enforces this.
+# ═══════════════════════════════════════════════════════════════════
+
+@app.post("/threads", response_model=ThreadResponse)
+def create_new_thread(
+    body: ThreadCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Creates a new chat thread for the logged-in user.
+    Frontend calls this when user clicks "New Chat".
+    Returns the full thread object (id, title, created_at).
+    Frontend uses the returned id to route messages to this thread.
+    """
+    thread = create_thread(user_id=current_user["id"], title=body.title)
+    return thread
+
+
+@app.get("/threads", response_model=list[ThreadResponse])
+def list_threads(current_user: dict = Depends(get_current_user)):
+    """
+    Returns all threads for the logged-in user, newest first.
+    Frontend calls this when the chat page loads to populate the sidebar.
+
+    WHY newest first?
+    The most recent conversation is what the user most likely wants to
+    continue. Showing newest at the top = less scrolling.
+    """
+    return get_threads_by_user(user_id=current_user["id"])
+
+
+@app.delete("/threads/{thread_id}")
+def remove_thread(
+    thread_id: int,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Deletes a thread. Only works if the thread belongs to the current user.
+
+    NOTE on {thread_id} in the URL:
+    This is a "path parameter" — part of the URL itself.
+    e.g. DELETE /threads/42  → thread_id = 42
+    FastAPI automatically extracts it and passes it to your function.
+    This is the REST convention for identifying a specific resource.
+    """
+    deleted = delete_thread(thread_id=thread_id, user_id=current_user["id"])
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    return {"message": "Thread deleted"}
+
+
+@app.patch("/threads/{thread_id}/title")
+def rename_thread(
+    thread_id: int,
+    body: ThreadCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Updates a thread's title.
+    Called automatically after the first message in a thread —
+    we use the first few words of the question as the thread title.
+    Also called if user manually renames a thread (post-MVP UI).
+
+    PATCH vs PUT:
+    PUT = replace the entire resource.
+    PATCH = update only one field.
+    We only update title, so PATCH is the correct HTTP verb here.
+    """
+    updated = update_thread_title(
+        thread_id=thread_id,
+        user_id=current_user["id"],
+        title=body.title
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    return {"message": "Title updated"}
