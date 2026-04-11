@@ -36,3 +36,6 @@ node_modules/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local planning / spec documents (personal working docs, not source)
+RAG_IMPROVEMENT_SPEC.md
